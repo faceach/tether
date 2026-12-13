@@ -27,7 +27,8 @@ open Tether.app
 
 ## How It Reads Session State
 
-- **Codex**: `~/.codex/state_5.sqlite` (`threads` table) + rollout file modification time
+- **Codex**: `~/.codex/state_5.sqlite` (`threads` table) + rollout `.jsonl` event state (`task_complete` / `task_started`)
 - **Antigravity**: `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`
-- **Claude**: `~/.claude/projects/<project>/*.jsonl`
+- **Claude Magpie**: `~/Library/Application Support/Claude-Magpie-3p/claude-code-sessions/*/*/local_*.json` + `~/.claude-magpie-desktop/projects/<encoded-cwd>/<cliSessionId>.jsonl`
+- **Claude CLI**: `~/.claude/projects/<project>/*.jsonl`
 - **Todo state**: Persisted locally in `~/.tether/dismissed.json`

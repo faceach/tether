@@ -36,7 +36,7 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -lsqlite3 \
-  "$ROOT/Sources/main.swift" \
+  "$ROOT/src/main.swift" \
   -o "$MACOS/Tether"
 
 echo "Built: $APP"
