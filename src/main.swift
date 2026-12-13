@@ -322,7 +322,13 @@ enum SessionScanner {
 
         let tail = readTailText(url: url, maxBytes: 65536)
         let lastLine = tail.split(separator: "\n").last.map(String.init) ?? ""
-        let lastQuery = extractQuery(tail)
+        var lastQuery = extractQuery(tail)
+        // Long agent turns (large tool outputs/diffs) can push the last user message beyond 64KB.
+        // Since this result is cached by mtime, a single 512KB fallback read has negligible overhead.
+        if lastQuery == nil {
+            let deeperTail = readTailText(url: url, maxBytes: 524288)
+            lastQuery = extractQuery(deeperTail)
+        }
         let fallbackTitle: String?
         if let extractFallbackTitle {
             let head = readFirstLines(url: url, maxBytes: 4096)
@@ -844,8 +850,8 @@ enum SessionScanner {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let collapsed = singleLine.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        if collapsed.count > 64 {
-            return String(collapsed.prefix(64)) + "…"
+        if collapsed.count > 140 {
+            return String(collapsed.prefix(140)) + "…"
         }
         return collapsed
     }
@@ -977,13 +983,9 @@ final class RadarViewModel: ObservableObject {
         case .codex:
             urlString = "codex://threads/\(session.id)"
         case .claude:
-            if session.id.hasPrefix("local_") {
-                urlString = "claude://claude-code/session/\(session.id)"
-            } else {
-                urlString = nil
-            }
+            urlString = nil
         case .antigravity:
-            urlString = "antigravity://conversation/\(session.id)"
+            urlString = nil
         }
 
         if let urlString, let url = URL(string: urlString) {
@@ -1019,6 +1021,7 @@ struct WindowDragArea: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 
     final class DraggableNSView: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {
             window?.performDrag(with: event)
         }
@@ -1291,33 +1294,37 @@ struct SessionRow: View {
             // Harness app logo
             HarnessLogoView(harness: session.harness, size: 19)
 
-            // Title + latest query + project/time
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.92))
-                    .lineLimit(1)
-                if let query = session.lastQuery, !query.isEmpty, query != session.title {
-                    Text(query)
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.62))
+            // Title + latest query + project/time (Button ensures reliable single-click even with .onDrag)
+            Button(action: onFocus) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.92))
                         .lineLimit(1)
+                    if let query = session.lastQuery, !query.isEmpty, query != session.title {
+                        Text(query)
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.62))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 5) {
+                        Text(session.project)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.48))
+                            .lineLimit(1)
+                        Text("·")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.3))
+                        Text(relativeTime(session.updatedAt))
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.42))
+                    }
                 }
-                HStack(spacing: 5) {
-                    Text(session.project)
-                        .font(.system(size: 9.5))
-                        .foregroundColor(.white.opacity(0.48))
-                        .lineLimit(1)
-                    Text("·")
-                        .font(.system(size: 9.5))
-                        .foregroundColor(.white.opacity(0.3))
-                    Text(relativeTime(session.updatedAt))
-                        .font(.system(size: 9.5))
-                        .foregroundColor(.white.opacity(0.42))
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
 
             // Star button (pin favorite session to top)
             Button(action: onToggleStar) {
@@ -1367,7 +1374,6 @@ struct SessionRow: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering in onHoverChange(hovering) }
-        .onTapGesture { onFocus() }
     }
 
     private func relativeTime(_ date: Date) -> String {
@@ -1473,7 +1479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.hasShadow = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.isMovableByWindowBackground = true
+        panel.isMovableByWindowBackground = false
         panel.minSize = NSSize(width: defaultWidth, height: collapsedHeight)
 
         let rootView = WidgetView(
