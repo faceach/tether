@@ -917,10 +917,7 @@ final class RadarViewModel: ObservableObject {
     }
 
     private func applyOrdering(_ active: [AgentSession]) -> [AgentSession] {
-        let base = orderStore.ordered(active)
-        let starred = base.filter { starredStore.isStarred($0.dismissKey) }
-        let normal = base.filter { !starredStore.isStarred($0.dismissKey) }
-        return starred + normal
+        return orderStore.ordered(active)
     }
 
     func isStarred(_ session: AgentSession) -> Bool {
@@ -960,11 +957,50 @@ final class RadarViewModel: ObservableObject {
         onCountChanged?(0)
     }
 
+    struct SessionGroup: Identifiable {
+        let id: String
+        let title: String
+        let isStarredGroup: Bool
+        let sessions: [AgentSession]
+    }
+
+    var groupedSessions: [SessionGroup] {
+        var projectOrder: [String] = []
+        var projectDisplay: [String: String] = [:]
+        var buckets: [String: [AgentSession]] = [:]
+
+        for s in sessions {
+            let key = s.project.lowercased()
+            if buckets[key] == nil {
+                projectOrder.append(key)
+                projectDisplay[key] = s.project
+                buckets[key] = []
+            }
+            buckets[key]?.append(s)
+        }
+
+        var groups: [SessionGroup] = []
+        for key in projectOrder {
+            if let list = buckets[key], !list.isEmpty {
+                let starred = list.filter { starredStore.isStarred($0.dismissKey) }
+                let normal = list.filter { !starredStore.isStarred($0.dismissKey) }
+                groups.append(SessionGroup(
+                    id: "proj:\(key)",
+                    title: projectDisplay[key] ?? key,
+                    isStarredGroup: false,
+                    sessions: starred + normal
+                ))
+            }
+        }
+        return groups
+    }
+
     func moveSession(fromKey: String, toKey: String) {
         guard fromKey != toKey,
               starredStore.isStarred(fromKey) == starredStore.isStarred(toKey),
               let fromIndex = sessions.firstIndex(where: { $0.dismissKey == fromKey }),
-              let toIndex = sessions.firstIndex(where: { $0.dismissKey == toKey }) else { return }
+              let toIndex = sessions.firstIndex(where: { $0.dismissKey == toKey }),
+              sessions[fromIndex].project.lowercased() == sessions[toIndex].project.lowercased() else { return }
         let item = sessions.remove(at: fromIndex)
         sessions.insert(item, at: toIndex)
         orderStore.saveOrder(from: sessions)
@@ -1197,52 +1233,73 @@ struct WidgetView: View {
                 .frame(maxWidth: .infinity, minHeight: 72)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 6) {
-                        ForEach(vm.sessions) { session in
-                            SessionRow(
-                                session: session,
-                                isStarred: vm.isStarred(session),
-                                isHovering: vm.hoveredKey == session.dismissKey,
-                                isDragging: vm.draggedKey == session.dismissKey,
-                                onHoverChange: { hovering in
-                                    vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
-                                },
-                                onFocus: { vm.openSession(session) },
-                                onToggleStar: { vm.toggleStar(session) },
-                                onDone: { vm.markDone(session) }
-                            )
-                            .onDrag({
-                                vm.draggedKey = session.dismissKey
-                                return NSItemProvider(object: session.dismissKey as NSString)
-                            }, preview: {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(session.status.dotColor)
-                                        .frame(width: 7, height: 7)
-                                    HarnessLogoView(harness: session.harness, size: 15)
-                                    Text(session.title)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.white)
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(vm.groupedSessions) { group in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 5) {
+                                    if group.isStarredGroup {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(Color(red: 0.99, green: 0.80, blue: 0.24))
+                                    }
+                                    Text(group.title)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.62))
                                         .lineLimit(1)
+                                    Text("\(group.sessions.count)")
+                                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.38))
+                                    Spacer()
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color(white: 0.14))
-                                        .overlay(
+                                .padding(.horizontal, 4)
+
+                                ForEach(group.sessions) { session in
+                                    SessionRow(
+                                        session: session,
+                                        isStarred: vm.isStarred(session),
+                                        isHovering: vm.hoveredKey == session.dismissKey,
+                                        isDragging: vm.draggedKey == session.dismissKey,
+                                        onHoverChange: { hovering in
+                                            vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
+                                        },
+                                        onFocus: { vm.openSession(session) },
+                                        onToggleStar: { vm.toggleStar(session) },
+                                        onDone: { vm.markDone(session) }
+                                    )
+                                    .onDrag({
+                                        vm.draggedKey = session.dismissKey
+                                        return NSItemProvider(object: session.dismissKey as NSString)
+                                    }, preview: {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(session.status.dotColor)
+                                                .frame(width: 7, height: 7)
+                                            HarnessLogoView(harness: session.harness, size: 15)
+                                            Text(session.title)
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
                                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                                                .fill(Color(white: 0.14))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                                                )
                                         )
-                                )
-                            })
-                            .onDrop(
-                                of: [UTType.plainText],
-                                delegate: SessionDropDelegate(
-                                    targetKey: session.dismissKey,
-                                    vm: vm
-                                )
-                            )
+                                    })
+                                    .onDrop(
+                                        of: [UTType.plainText],
+                                        delegate: SessionDropDelegate(
+                                            targetKey: session.dismissKey,
+                                            vm: vm
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
                     .padding(10)
@@ -1296,29 +1353,29 @@ struct SessionRow: View {
 
             // Title + latest query + project/time (Button ensures reliable single-click even with .onDrag)
             Button(action: onFocus) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(session.title)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.white.opacity(0.92))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
                         .lineLimit(1)
                     if let query = session.lastQuery, !query.isEmpty, query != session.title {
                         Text(query)
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.62))
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundColor(.white.opacity(0.92))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 5) {
                         Text(session.project)
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.white.opacity(0.48))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.58))
                             .lineLimit(1)
                         Text("·")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.white.opacity(0.3))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.35))
                         Text(relativeTime(session.updatedAt))
-                            .font(.system(size: 9.5))
-                            .foregroundColor(.white.opacity(0.42))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.52))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1352,8 +1409,8 @@ struct SessionRow: View {
             .buttonStyle(.plain)
             .help("Mark done (hide until next update)")
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8.5)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
