@@ -33,6 +33,69 @@ enum Harness: String, Codable, CaseIterable {
         case .antigravity: return ["Antigravity", "Google Antigravity"]
         }
     }
+
+    var appPaths: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        switch self {
+        case .claude:
+            return [
+                "\(home)/Applications/Claude Magpie.app",
+                "/Applications/Claude Magpie.app",
+                "/Applications/Claude.app",
+                "\(home)/Applications/Claude.app"
+            ]
+        case .codex:
+            return [
+                "/Applications/Codex.app",
+                "\(home)/Applications/Codex.app",
+                "/Applications/ChatGPT.app",
+                "\(home)/Applications/ChatGPT.app"
+            ]
+        case .antigravity:
+            return [
+                "/Applications/Antigravity.app",
+                "\(home)/Applications/Antigravity.app"
+            ]
+        }
+    }
+
+    private static var iconCache: [Harness: NSImage] = [:]
+
+    var appIcon: NSImage? {
+        if let cached = Harness.iconCache[self] {
+            return cached
+        }
+        for path in appPaths where FileManager.default.fileExists(atPath: path) {
+            let img = NSWorkspace.shared.icon(forFile: path)
+            img.size = NSSize(width: 36, height: 36)
+            Harness.iconCache[self] = img
+            return img
+        }
+        return nil
+    }
+}
+
+struct HarnessLogoView: View {
+    let harness: Harness
+    var size: CGFloat = 18
+
+    var body: some View {
+        if let nsImage = harness.appIcon {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        } else {
+            Text(harness.badgeText)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 5).fill(harness.color.opacity(0.85)))
+        }
+    }
 }
 
 enum SessionStatus: Int, Comparable {
@@ -182,6 +245,45 @@ final class OrderStore {
         // Keep inactive historical keys at the end, put current visible order first
         let remaining = order.filter { !activeSet.contains($0) }
         order = activeKeys + remaining
+        save()
+    }
+}
+
+// MARK: - Starred Store (Pinned favorite sessions always on top)
+
+final class StarredStore {
+    private let fileURL: URL
+    private var starred: Set<String> = []
+
+    init() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tether")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("starred.json")
+        load()
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else { return }
+        starred = Set(arr)
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(Array(starred)) {
+            try? data.write(to: fileURL)
+        }
+    }
+
+    func isStarred(_ key: String) -> Bool {
+        starred.contains(key)
+    }
+
+    func toggle(_ key: String) {
+        if starred.contains(key) {
+            starred.remove(key)
+        } else {
+            starred.insert(key)
+        }
         save()
     }
 }
@@ -783,9 +885,11 @@ final class RadarViewModel: ObservableObject {
     @Published var wipLimit: Int = 3
     @Published var hoveredKey: String? = nil
     @Published var draggedKey: String? = nil
+    @Published var starredVersion: Int = 0
 
     private let dismissedStore = DismissedStore()
     private let orderStore = OrderStore()
+    private let starredStore = StarredStore()
     private var timer: Timer?
     var onCountChanged: ((Int) -> Void)?
 
@@ -802,12 +906,30 @@ final class RadarViewModel: ObservableObject {
         }
     }
 
+    private func applyOrdering(_ active: [AgentSession]) -> [AgentSession] {
+        let base = orderStore.ordered(active)
+        let starred = base.filter { starredStore.isStarred($0.dismissKey) }
+        let normal = base.filter { !starredStore.isStarred($0.dismissKey) }
+        return starred + normal
+    }
+
+    func isStarred(_ session: AgentSession) -> Bool {
+        starredStore.isStarred(session.dismissKey)
+    }
+
+    func toggleStar(_ session: AgentSession) {
+        starredStore.toggle(session.dismissKey)
+        starredVersion += 1
+        sessions = applyOrdering(sessions)
+        orderStore.saveOrder(from: sessions)
+    }
+
     func refresh() {
         DispatchQueue.global(qos: .utility).async {
             let all = SessionScanner.scanAll()
             DispatchQueue.main.async {
                 let active = all.filter { !self.dismissedStore.isDismissed($0) }
-                let ordered = self.orderStore.ordered(active)
+                let ordered = self.applyOrdering(active)
                 if self.sessions != ordered {
                     self.sessions = ordered
                     self.onCountChanged?(ordered.count)
@@ -830,6 +952,7 @@ final class RadarViewModel: ObservableObject {
 
     func moveSession(fromKey: String, toKey: String) {
         guard fromKey != toKey,
+              starredStore.isStarred(fromKey) == starredStore.isStarred(toKey),
               let fromIndex = sessions.firstIndex(where: { $0.dismissKey == fromKey }),
               let toIndex = sessions.firstIndex(where: { $0.dismissKey == toKey }) else { return }
         let item = sessions.remove(at: fromIndex)
@@ -1070,12 +1193,14 @@ struct WidgetView: View {
                         ForEach(vm.sessions) { session in
                             SessionRow(
                                 session: session,
+                                isStarred: vm.isStarred(session),
                                 isHovering: vm.hoveredKey == session.dismissKey,
                                 isDragging: vm.draggedKey == session.dismissKey,
                                 onHoverChange: { hovering in
                                     vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
                                 },
                                 onFocus: { vm.openSession(session) },
+                                onToggleStar: { vm.toggleStar(session) },
                                 onDone: { vm.markDone(session) }
                             )
                             .onDrag({
@@ -1086,12 +1211,7 @@ struct WidgetView: View {
                                     Circle()
                                         .fill(session.status.dotColor)
                                         .frame(width: 7, height: 7)
-                                    Text(session.harness.badgeText)
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(RoundedRectangle(cornerRadius: 4).fill(session.harness.color))
+                                    HarnessLogoView(harness: session.harness, size: 15)
                                     Text(session.title)
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(.white)
@@ -1147,10 +1267,12 @@ struct SessionDropDelegate: DropDelegate {
 
 struct SessionRow: View {
     let session: AgentSession
+    let isStarred: Bool
     let isHovering: Bool
     let isDragging: Bool
     let onHoverChange: (Bool) -> Void
     let onFocus: () -> Void
+    let onToggleStar: () -> Void
     let onDone: () -> Void
 
     var body: some View {
@@ -1161,13 +1283,8 @@ struct SessionRow: View {
                 .frame(width: 8, height: 8)
                 .shadow(color: session.status.dotColor.opacity(0.6), radius: session.status == .waiting ? 4 : 2)
 
-            // Harness badge
-            Text(session.harness.badgeText)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundColor(.white)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 5).fill(session.harness.color.opacity(0.85)))
+            // Harness app logo
+            HarnessLogoView(harness: session.harness, size: 19)
 
             // Title + latest query + project/time
             VStack(alignment: .leading, spacing: 2) {
@@ -1197,6 +1314,21 @@ struct SessionRow: View {
 
             Spacer(minLength: 4)
 
+            // Star button (pin favorite session to top)
+            Button(action: onToggleStar) {
+                Image(systemName: isStarred ? "star.fill" : "star")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundColor(
+                        isStarred
+                            ? Color(red: 0.99, green: 0.80, blue: 0.24)
+                            : (isHovering ? .white.opacity(0.65) : .white.opacity(0.22))
+                    )
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isStarred ? "Unstar session" : "Star session (keep on top)")
+
             // Todo Done button
             Button(action: onDone) {
                 Image(systemName: "checkmark.circle")
@@ -1222,8 +1354,10 @@ struct SessionRow: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isDragging ? Color.white.opacity(0.28) : Color.clear,
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                    isDragging
+                        ? Color.white.opacity(0.28)
+                        : (isStarred ? Color(red: 0.99, green: 0.80, blue: 0.24).opacity(0.32) : Color.clear),
+                    style: isDragging ? StrokeStyle(lineWidth: 1, dash: [4, 3]) : StrokeStyle(lineWidth: 1)
                 )
         )
         .contentShape(Rectangle())
