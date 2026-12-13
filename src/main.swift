@@ -1067,6 +1067,7 @@ struct WidgetView: View {
                     sessionList
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .preferredColorScheme(.dark)
     }
@@ -1493,7 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     x: oldFrame.minX,
                     y: oldFrame.maxY - targetSize.height
                 )
-                self.panel.setFrame(NSRect(origin: newOrigin, size: targetSize), display: true, animate: true)
+                self.panel.setFrame(NSRect(origin: newOrigin, size: targetSize), display: true, animate: false)
                 self.saveWindowState()
             }
         )
