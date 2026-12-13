@@ -787,6 +787,7 @@ final class RadarViewModel: ObservableObject {
     private let dismissedStore = DismissedStore()
     private let orderStore = OrderStore()
     private var timer: Timer?
+    var onCountChanged: ((Int) -> Void)?
 
     var waitingCount: Int { sessions.filter { $0.status == .waiting }.count }
     var workingCount: Int { sessions.filter { $0.status == .working }.count }
@@ -809,6 +810,7 @@ final class RadarViewModel: ObservableObject {
                 let ordered = self.orderStore.ordered(active)
                 if self.sessions != ordered {
                     self.sessions = ordered
+                    self.onCountChanged?(ordered.count)
                 }
             }
         }
@@ -817,11 +819,13 @@ final class RadarViewModel: ObservableObject {
     func markDone(_ session: AgentSession) {
         dismissedStore.markDone(session)
         sessions.removeAll { $0.dismissKey == session.dismissKey }
+        onCountChanged?(sessions.count)
     }
 
     func clearAllActive() {
         dismissedStore.markAllDone(sessions)
         sessions.removeAll()
+        onCountChanged?(0)
     }
 
     func moveSession(fromKey: String, toKey: String) {
@@ -1303,13 +1307,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
 
         setupMenuBarItem()
+        vm.onCountChanged = { [weak self] count in
+            self?.updateStatusItemTitle(count: count)
+        }
+        updateStatusItemTitle(count: vm.sessions.count)
+    }
+
+    private func makeMenuBarIcon() -> NSImage {
+        let size = NSSize(width: 17, height: 17)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let center = NSPoint(x: rect.midX - 0.6, y: rect.midY + 0.5)
+            let r: CGFloat = 6.1
+
+            NSColor.black.setStroke()
+
+            // Outer yarn ball circle
+            let circleRect = NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+            let circle = NSBezierPath(ovalIn: circleRect)
+            circle.lineWidth = 1.35
+            circle.stroke()
+
+            // Intertwined yarn strands clipped inside the circle
+            NSGraphicsContext.saveGraphicsState()
+            circle.addClip()
+
+            let strands: [(NSPoint, NSPoint, NSPoint)] = [
+                // (start, end, control)
+                (NSPoint(x: center.x - r, y: center.y + 1.8), NSPoint(x: center.x + r, y: center.y + 3.2), NSPoint(x: center.x, y: center.y - 2.2)),
+                (NSPoint(x: center.x - r, y: center.y - 2.6), NSPoint(x: center.x + r, y: center.y - 0.8), NSPoint(x: center.x + 0.5, y: center.y - 5.5)),
+                (NSPoint(x: center.x - 2.2, y: center.y + r), NSPoint(x: center.x + 3.6, y: center.y - r), NSPoint(x: center.x - 3.0, y: center.y - 1.5)),
+                (NSPoint(x: center.x + 2.4, y: center.y + r), NSPoint(x: center.x - 3.4, y: center.y - r), NSPoint(x: center.x + 3.4, y: center.y - 0.5))
+            ]
+
+            for (p0, p1, ctrl) in strands {
+                let path = NSBezierPath()
+                path.lineWidth = 1.15
+                path.lineCapStyle = .round
+                path.move(to: p0)
+                path.curve(to: p1, controlPoint1: ctrl, controlPoint2: ctrl)
+                path.stroke()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+
+            // Trailing loose thread tail at bottom-right
+            let tail = NSBezierPath()
+            tail.lineWidth = 1.3
+            tail.lineCapStyle = .round
+            tail.move(to: NSPoint(x: center.x + 3.8, y: center.y - 4.7))
+            tail.curve(
+                to: NSPoint(x: rect.maxX - 1.0, y: rect.minY + 1.6),
+                controlPoint1: NSPoint(x: center.x + 5.6, y: center.y - 6.8),
+                controlPoint2: NSPoint(x: rect.maxX - 2.6, y: rect.minY + 1.2)
+            )
+            tail.stroke()
+
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private func updateStatusItemTitle(count: Int) {
+        statusItem?.button?.image = makeMenuBarIcon()
+        statusItem?.button?.imagePosition = .imageLeading
+        statusItem?.button?.title = count > 0 ? " \(count)" : ""
     }
 
     private var toggleItem: NSMenuItem?
 
     private func setupMenuBarItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.title = "◎"
+        statusItem?.button?.image = makeMenuBarIcon()
+        statusItem?.button?.imagePosition = .imageLeading
         let menu = NSMenu()
         let toggle = NSMenuItem(title: "Hide Widget", action: #selector(toggleWidgetVisibility), keyEquivalent: "h")
         self.toggleItem = toggle

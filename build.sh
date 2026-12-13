@@ -19,6 +19,8 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
     <string>com.faceach.tether</string>
     <key>CFBundleName</key>
     <string>Tether</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -30,6 +32,21 @@ cat > "$APP/Contents/Info.plist" << 'EOF'
 </dict>
 </plist>
 EOF
+
+# Generate macOS AppIcon.icns from CoreGraphics vector script
+ICON_TMP="$(mktemp -d)"
+trap 'rm -rf "$ICON_TMP"' EXIT
+ICON_PNG="$ICON_TMP/AppIcon.png"
+ICONSET="$ICON_TMP/AppIcon.iconset"
+mkdir -p "$ICONSET"
+
+swift "$ROOT/scripts/generate_icon.swift" "$ICON_PNG" >/dev/null
+for sz in 16 32 128 256 512; do
+  sips -z "$sz" "$sz" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+  sz2=$((sz * 2))
+  sips -z "$sz2" "$sz2" "$ICON_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$RESOURCES/AppIcon.icns"
 
 swiftc \
   -O \
