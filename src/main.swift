@@ -400,10 +400,12 @@ enum SessionScanner {
                 let path = String(cString: rolloutC)
                 rolloutPath = path
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                   let mtime = attrs[.modificationDate] as? Date, mtime > updatedAt {
+                   let mtime = attrs[.modificationDate] as? Date {
+                    // Use rollout transcript mtime so merely opening/viewing a thread doesn't bump activity
                     updatedAt = mtime
                 }
             }
+            guard now.timeIntervalSince(updatedAt) < activeWindowSeconds else { continue }
 
             let project = URL(fileURLWithPath: cwd).lastPathComponent
             let cleanTitle = sanitizeTitle(rawTitle)
@@ -657,10 +659,11 @@ enum SessionScanner {
                     let originCwd = (obj["originCwd"] as? String) ?? cwd
                     let rawTitle = (obj["title"] as? String) ?? ""
 
-                    var updatedAt = fileMtime
-                    if let lastActivityMs = obj["lastActivityAt"] as? Double {
-                        let d = Date(timeIntervalSince1970: lastActivityMs / 1000.0)
-                        if d > updatedAt { updatedAt = d }
+                    // Use lastTurnEdgeAt only (which updates strictly on real conversation turns,
+                    // NOT on mere focus/view like fileMtime or lastActivityAt).
+                    var updatedAt: Date? = nil
+                    if let lastTurnMs = obj["lastTurnEdgeAt"] as? Double {
+                        updatedAt = Date(timeIntervalSince1970: lastTurnMs / 1000.0)
                     }
 
                     var transcriptURL: URL?
@@ -673,14 +676,15 @@ enum SessionScanner {
                             .appendingPathComponent("\(cliId).jsonl")
                         if FileManager.default.fileExists(atPath: candidate.path) {
                             transcriptURL = candidate
-                            if let tAttrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
-                               let tMtime = tAttrs[.modificationDate] as? Date, tMtime > updatedAt {
+                            if updatedAt == nil,
+                               let tAttrs = try? FileManager.default.attributesOfItem(atPath: candidate.path),
+                               let tMtime = tAttrs[.modificationDate] as? Date {
                                 updatedAt = tMtime
                             }
                         }
                     }
 
-                    guard now.timeIntervalSince(updatedAt) < activeWindowSeconds else { continue }
+                    guard let updatedAt, now.timeIntervalSince(updatedAt) < activeWindowSeconds else { continue }
 
                     let project = URL(fileURLWithPath: originCwd).lastPathComponent
                     let cleanTitle = sanitizeTitle(rawTitle)
@@ -1374,6 +1378,38 @@ struct SessionRow: View {
     }
 }
 
+// MARK: - Window Frame Persistence
+
+struct WindowState: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var expandedHeight: Double
+    var isCollapsed: Bool
+}
+
+final class WindowStateStore {
+    private let fileURL: URL
+
+    init() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tether")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("window.json")
+    }
+
+    func load() -> WindowState? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return try? JSONDecoder().decode(WindowState.self, from: data)
+    }
+
+    func save(_ state: WindowState) {
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: fileURL)
+        }
+    }
+}
+
 // MARK: - App Delegate & Floating Panel
 
 final class FloatingPanel: NSPanel {
@@ -1382,10 +1418,11 @@ final class FloatingPanel: NSPanel {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingPanel!
     private var vm = RadarViewModel()
     private var statusItem: NSStatusItem?
+    private let windowStore = WindowStateStore()
 
     private let defaultWidth: CGFloat = 310
     private var lastExpandedHeight: CGFloat = 320
@@ -1395,18 +1432,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let initialSize = NSSize(width: defaultWidth, height: lastExpandedHeight)
-        let origin = NSPoint(
-            x: screenFrame.maxX - initialSize.width - 20,
-            y: screenFrame.maxY - initialSize.height - 20
-        )
+        let initialRect: NSRect
+        if let saved = windowStore.load() {
+            lastExpandedHeight = max(CGFloat(saved.expandedHeight), 120)
+            vm.isCollapsed = saved.isCollapsed
+            let w = max(CGFloat(saved.width), defaultWidth)
+            let h = saved.isCollapsed ? collapsedHeight : max(CGFloat(saved.height), collapsedHeight)
+            let candidate = NSRect(x: saved.x, y: saved.y, width: w, height: h)
+            // Keep saved position as long as it intersects any connected screen
+            let onAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(candidate) }
+            if onAnyScreen {
+                initialRect = candidate
+            } else {
+                initialRect = NSRect(
+                    x: screenFrame.maxX - w - 20,
+                    y: screenFrame.maxY - h - 20,
+                    width: w,
+                    height: h
+                )
+            }
+        } else {
+            let initialSize = NSSize(width: defaultWidth, height: lastExpandedHeight)
+            let origin = NSPoint(
+                x: screenFrame.maxX - initialSize.width - 20,
+                y: screenFrame.maxY - initialSize.height - 20
+            )
+            initialRect = NSRect(origin: origin, size: initialSize)
+        }
 
         panel = FloatingPanel(
-            contentRect: NSRect(origin: origin, size: initialSize),
+            contentRect: initialRect,
             styleMask: [.borderless, .nonactivatingPanel, .resizable],
             backing: .buffered,
             defer: false
         )
+        panel.delegate = self
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -1434,6 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     y: oldFrame.maxY - targetSize.height
                 )
                 self.panel.setFrame(NSRect(origin: newOrigin, size: targetSize), display: true, animate: true)
+                self.saveWindowState()
             }
         )
 
@@ -1445,6 +1506,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateStatusItemTitle(count: count)
         }
         updateStatusItemTitle(count: vm.sessions.count)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        saveWindowState()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if !vm.isCollapsed && panel.frame.height > collapsedHeight + 20 {
+            lastExpandedHeight = panel.frame.height
+        }
+        saveWindowState()
+    }
+
+    private func saveWindowState() {
+        guard panel != nil else { return }
+        let f = panel.frame
+        windowStore.save(WindowState(
+            x: f.origin.x,
+            y: f.origin.y,
+            width: f.size.width,
+            height: f.size.height,
+            expandedHeight: lastExpandedHeight,
+            isCollapsed: vm.isCollapsed
+        ))
     }
 
     private func makeMenuBarIcon() -> NSImage {
