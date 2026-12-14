@@ -239,6 +239,10 @@ final class OrderStore {
         return combined
     }
 
+    func allOrderedKeys() -> [String] {
+        order
+    }
+
     func saveOrder(from sessions: [AgentSession]) {
         let activeKeys = sessions.map { $0.dismissKey }
         let activeSet = Set(activeKeys)
@@ -278,6 +282,10 @@ final class StarredStore {
         starred.contains(key)
     }
 
+    func allKeys() -> Set<String> {
+        starred
+    }
+
     func toggle(_ key: String) {
         if starred.contains(key) {
             starred.remove(key)
@@ -288,10 +296,50 @@ final class StarredStore {
     }
 }
 
+// MARK: - Accepted Store (Confirmed sessions vs Pending ghost sessions)
+
+final class AcceptedStore {
+    private let fileURL: URL
+    private var accepted: Set<String> = []
+
+    init(seedKeysIfMissing: [String] = []) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tether")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("accepted.json")
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            load()
+        } else if !seedKeysIfMissing.isEmpty {
+            accepted = Set(seedKeysIfMissing)
+            save()
+        }
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let arr = try? JSONDecoder().decode([String].self, from: data) else { return }
+        accepted = Set(arr)
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(Array(accepted)) {
+            try? data.write(to: fileURL)
+        }
+    }
+
+    func isAccepted(_ key: String) -> Bool {
+        accepted.contains(key)
+    }
+
+    func accept(_ key: String) {
+        accepted.insert(key)
+        save()
+    }
+}
+
 // MARK: - Harness Scanners
 
 enum SessionScanner {
-    static let activeWindowSeconds: TimeInterval = 6 * 3600 // Last 6 hours
+    static let activeWindowSeconds: TimeInterval = 12 * 3600 // Last 12 hours
     static let workingRecencySeconds: TimeInterval = 15
 
     private struct CachedFileInfo {
@@ -349,20 +397,25 @@ enum SessionScanner {
         return (lastLine, lastQuery, fallbackTitle)
     }
 
-    static func scanAll() -> [AgentSession] {
+    static func scanAll(starredKeys: Set<String> = []) -> [AgentSession] {
         var results: [AgentSession] = []
-        results.append(contentsOf: scanCodex())
-        results.append(contentsOf: scanAntigravity())
-        results.append(contentsOf: scanClaudeMagpie())
-        results.append(contentsOf: scanClaude())
+        results.append(contentsOf: scanCodex(starredKeys: starredKeys))
+        results.append(contentsOf: scanAntigravity(starredKeys: starredKeys))
+        results.append(contentsOf: scanClaudeMagpie(starredKeys: starredKeys))
+        results.append(contentsOf: scanClaude(starredKeys: starredKeys))
         return results.sorted { a, b in
             if a.status != b.status { return a.status < b.status }
             return a.updatedAt > b.updatedAt
         }
     }
 
+    private static func isWithinWindow(_ date: Date, now: Date, key: String, starredKeys: Set<String>) -> Bool {
+        if starredKeys.contains(key) { return true }
+        return now.timeIntervalSince(date) < activeWindowSeconds
+    }
+
     // 1. Codex (~/.codex/state_5.sqlite)
-    private static func scanCodex() -> [AgentSession] {
+    private static func scanCodex(starredKeys: Set<String>) -> [AgentSession] {
         let dbPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/state_5.sqlite").path
         guard FileManager.default.fileExists(atPath: dbPath) else { return [] }
@@ -373,13 +426,15 @@ enum SessionScanner {
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 200)
 
-        let cutoff = Int64(Date().timeIntervalSince1970 - activeWindowSeconds)
+        // Fetch recent threads plus a wider window when starred sessions exist so starred items never expire
+        let cutoff = starredKeys.isEmpty ? Int64(Date().timeIntervalSince1970 - activeWindowSeconds) : 0
+        let limit = starredKeys.isEmpty ? 20 : 100
         let query = """
             SELECT id, COALESCE(NULLIF(TRIM(name), ''), title), cwd, updated_at, rollout_path
             FROM threads
             WHERE archived = 0 AND updated_at > ?
             ORDER BY updated_at DESC
-            LIMIT 20;
+            LIMIT \(limit);
         """
 
         var stmt: OpaquePointer?
@@ -411,7 +466,8 @@ enum SessionScanner {
                     updatedAt = mtime
                 }
             }
-            guard now.timeIntervalSince(updatedAt) < activeWindowSeconds else { continue }
+            let dismissKey = "\(Harness.codex.rawValue):\(id)"
+            guard isWithinWindow(updatedAt, now: now, key: dismissKey, starredKeys: starredKeys) else { continue }
 
             let project = URL(fileURLWithPath: cwd).lastPathComponent
             let cleanTitle = sanitizeTitle(rawTitle)
@@ -524,7 +580,7 @@ enum SessionScanner {
         return map
     }
 
-    private static func scanAntigravity() -> [AgentSession] {
+    private static func scanAntigravity(starredKeys: Set<String>) -> [AgentSession] {
         let brainDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/brain")
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -539,9 +595,10 @@ enum SessionScanner {
             let id = dir.lastPathComponent
             if id == "tempmediaStorage" { continue }
             let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+            let dismissKey = "\(Harness.antigravity.rawValue):\(id)"
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: transcript.path),
                   let mtime = attrs[.modificationDate] as? Date,
-                  now.timeIntervalSince(mtime) < activeWindowSeconds else { continue }
+                  isWithinWindow(mtime, now: now, key: dismissKey, starredKeys: starredKeys) else { continue }
 
             let summary = summaries[id]
             let dbTitle = sanitizeTitle(summary?.title ?? "")
@@ -627,7 +684,7 @@ enum SessionScanner {
     }
 
     // 3. Claude Magpie (~/Library/Application Support/Claude-Magpie-3p/claude-code-sessions/*/*/local_*.json)
-    private static func scanClaudeMagpie() -> [AgentSession] {
+    private static func scanClaudeMagpie(starredKeys: Set<String>) -> [AgentSession] {
         let baseDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Claude-Magpie-3p/claude-code-sessions")
         guard let orgDirs = try? FileManager.default.contentsOfDirectory(
@@ -650,9 +707,11 @@ enum SessionScanner {
                 ) else { continue }
 
                 for file in files where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json" {
+                    let filenameId = file.deletingPathExtension().lastPathComponent
+                    let filenameKey = "\(Harness.claude.rawValue):\(filenameId)"
                     guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
                           let fileMtime = attrs[.modificationDate] as? Date,
-                          now.timeIntervalSince(fileMtime) < activeWindowSeconds * 2 else { continue }
+                          (starredKeys.contains(filenameKey) || now.timeIntervalSince(fileMtime) < activeWindowSeconds * 2) else { continue }
 
                     guard let data = try? Data(contentsOf: file),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -690,7 +749,8 @@ enum SessionScanner {
                         }
                     }
 
-                    guard let updatedAt, now.timeIntervalSince(updatedAt) < activeWindowSeconds else { continue }
+                    let dismissKey = "\(Harness.claude.rawValue):\(sessionId)"
+                    guard let updatedAt, isWithinWindow(updatedAt, now: now, key: dismissKey, starredKeys: starredKeys) else { continue }
 
                     let project = URL(fileURLWithPath: originCwd).lastPathComponent
                     let cleanTitle = sanitizeTitle(rawTitle)
@@ -725,7 +785,7 @@ enum SessionScanner {
     }
 
     // 4. Claude CLI (~/.claude/projects/*/*.jsonl)
-    private static func scanClaude() -> [AgentSession] {
+    private static func scanClaude(starredKeys: Set<String>) -> [AgentSession] {
         let projectsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude/projects")
         guard let projectDirs = try? FileManager.default.contentsOfDirectory(
@@ -741,11 +801,11 @@ enum SessionScanner {
             ) else { continue }
 
             for file in files where file.pathExtension == "jsonl" {
+                let id = file.deletingPathExtension().lastPathComponent
+                let dismissKey = "\(Harness.claude.rawValue):\(id)"
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
                       let mtime = attrs[.modificationDate] as? Date,
-                      now.timeIntervalSince(mtime) < activeWindowSeconds else { continue }
-
-                let id = file.deletingPathExtension().lastPathComponent
+                      isWithinWindow(mtime, now: now, key: dismissKey, starredKeys: starredKeys) else { continue }
                 let projName = projDir.lastPathComponent
                     .split(separator: "-")
                     .last
@@ -896,24 +956,39 @@ final class RadarViewModel: ObservableObject {
     @Published var hoveredKey: String? = nil
     @Published var draggedKey: String? = nil
     @Published var starredVersion: Int = 0
+    @Published var acceptedVersion: Int = 0
 
     private let dismissedStore = DismissedStore()
     private let orderStore = OrderStore()
     private let starredStore = StarredStore()
+    private let acceptedStore: AcceptedStore
     private var timer: Timer?
     var onCountChanged: ((Int) -> Void)?
 
-    var waitingCount: Int { sessions.filter { $0.status == .waiting }.count }
-    var workingCount: Int { sessions.filter { $0.status == .working }.count }
-    var isOverWipLimit: Bool { sessions.count > wipLimit }
+    var confirmedSessions: [AgentSession] { sessions.filter { isAccepted($0) } }
+    var confirmedCount: Int { confirmedSessions.count }
+    var waitingCount: Int { confirmedSessions.filter { $0.status == .waiting }.count }
+    var workingCount: Int { confirmedSessions.filter { $0.status == .working }.count }
+    var isOverWipLimit: Bool { confirmedCount > wipLimit }
 
     init() {
+        self.acceptedStore = AcceptedStore(seedKeysIfMissing: orderStore.allOrderedKeys())
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refresh()
             }
         }
+    }
+
+    func isAccepted(_ session: AgentSession) -> Bool {
+        acceptedStore.isAccepted(session.dismissKey) || starredStore.isStarred(session.dismissKey)
+    }
+
+    func acceptSession(_ session: AgentSession) {
+        acceptedStore.accept(session.dismissKey)
+        acceptedVersion += 1
+        onCountChanged?(confirmedCount)
     }
 
     private func applyOrdering(_ active: [AgentSession]) -> [AgentSession] {
@@ -932,14 +1007,15 @@ final class RadarViewModel: ObservableObject {
     }
 
     func refresh() {
+        let starredKeys = starredStore.allKeys()
         DispatchQueue.global(qos: .utility).async {
-            let all = SessionScanner.scanAll()
+            let all = SessionScanner.scanAll(starredKeys: starredKeys)
             DispatchQueue.main.async {
                 let active = all.filter { !self.dismissedStore.isDismissed($0) }
                 let ordered = self.applyOrdering(active)
                 if self.sessions != ordered {
                     self.sessions = ordered
-                    self.onCountChanged?(ordered.count)
+                    self.onCountChanged?(self.confirmedCount)
                 }
             }
         }
@@ -948,7 +1024,7 @@ final class RadarViewModel: ObservableObject {
     func markDone(_ session: AgentSession) {
         dismissedStore.markDone(session)
         sessions.removeAll { $0.dismissKey == session.dismissKey }
-        onCountChanged?(sessions.count)
+        onCountChanged?(confirmedCount)
     }
 
     func clearAllActive() {
@@ -1116,34 +1192,34 @@ struct WidgetView: View {
             // Draggable left + spacer region (keeps buttons on the right conflict-free)
             HStack(spacing: 8) {
                 // Active count badge
-                HStack(spacing: 4) {
-                    Text("\(vm.sessions.count)")
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                HStack(spacing: 5) {
+                    Text("\(vm.confirmedCount)")
+                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
                         .foregroundColor(vm.isOverWipLimit ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white)
                     Text("ACTIVE")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.55))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.6))
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
                 .background(
                     Capsule().fill(vm.isOverWipLimit ? Color.red.opacity(0.22) : Color.white.opacity(0.08))
                 )
 
                 // Waiting / Working signal pills
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     HStack(spacing: 4) {
-                        Circle().fill(SessionStatus.waiting.dotColor).frame(width: 7, height: 7)
+                        Circle().fill(SessionStatus.waiting.dotColor).frame(width: 8, height: 8)
                         Text("\(vm.waitingCount)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white.opacity(0.9))
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.92))
                     }
                     HStack(spacing: 4) {
-                        Circle().fill(SessionStatus.working.dotColor).frame(width: 7, height: 7)
+                        Circle().fill(SessionStatus.working.dotColor).frame(width: 8, height: 8)
                         Text("\(vm.workingCount)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white.opacity(0.9))
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.92))
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -1243,12 +1319,12 @@ struct WidgetView: View {
                                             .foregroundColor(Color(red: 0.99, green: 0.80, blue: 0.24))
                                     }
                                     Text(group.title)
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.62))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.70))
                                         .lineLimit(1)
                                     Text("\(group.sessions.count)")
-                                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                                        .foregroundColor(.white.opacity(0.38))
+                                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.45))
                                     Spacer()
                                 }
                                 .padding(.horizontal, 4)
@@ -1256,6 +1332,7 @@ struct WidgetView: View {
                                 ForEach(group.sessions) { session in
                                     SessionRow(
                                         session: session,
+                                        isPending: !vm.isAccepted(session),
                                         isStarred: vm.isStarred(session),
                                         isHovering: vm.hoveredKey == session.dismissKey,
                                         isDragging: vm.draggedKey == session.dismissKey,
@@ -1263,6 +1340,7 @@ struct WidgetView: View {
                                             vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
                                         },
                                         onFocus: { vm.openSession(session) },
+                                        onAccept: { vm.acceptSession(session) },
                                         onToggleStar: { vm.toggleStar(session) },
                                         onDone: { vm.markDone(session) }
                                     )
@@ -1332,50 +1410,63 @@ struct SessionDropDelegate: DropDelegate {
 
 struct SessionRow: View {
     let session: AgentSession
+    let isPending: Bool
     let isStarred: Bool
     let isHovering: Bool
     let isDragging: Bool
     let onHoverChange: (Bool) -> Void
     let onFocus: () -> Void
+    let onAccept: () -> Void
     let onToggleStar: () -> Void
     let onDone: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             // Status light
             Circle()
-                .fill(session.status.dotColor)
-                .frame(width: 8, height: 8)
-                .shadow(color: session.status.dotColor.opacity(0.6), radius: session.status == .waiting ? 4 : 2)
+                .fill(isPending ? Color.white.opacity(0.35) : session.status.dotColor)
+                .frame(width: 9, height: 9)
+                .shadow(color: isPending ? .clear : session.status.dotColor.opacity(0.6), radius: session.status == .waiting ? 4 : 2)
 
             // Harness app logo
-            HarnessLogoView(harness: session.harness, size: 19)
+            HarnessLogoView(harness: session.harness, size: 22)
+                .opacity(isPending ? 0.6 : 1.0)
 
             // Title + latest query + project/time (Button ensures reliable single-click even with .onDrag)
             Button(action: onFocus) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(session.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if isPending {
+                            Text("NEW")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundColor(.white.opacity(0.78))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.white.opacity(0.16)))
+                        }
+                        Text(session.title)
+                            .font(.system(size: 15.5, weight: isPending ? .medium : .semibold))
+                            .foregroundColor(.white.opacity(isPending ? 0.72 : 1.0))
+                            .lineLimit(1)
+                    }
                     if let query = session.lastQuery, !query.isEmpty, query != session.title {
                         Text(query)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundColor(.white.opacity(0.92))
+                            .font(.system(size: 13.5, weight: .regular))
+                            .foregroundColor(.white.opacity(isPending ? 0.56 : 0.94))
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         Text(session.project)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.white.opacity(0.58))
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(isPending ? 0.45 : 0.62))
                             .lineLimit(1)
                         Text("·")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.white.opacity(0.35))
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.38))
                         Text(relativeTime(session.updatedAt))
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.white.opacity(0.52))
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(isPending ? 0.42 : 0.56))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1383,40 +1474,66 @@ struct SessionRow: View {
             }
             .buttonStyle(.plain)
 
-            // Star button (pin favorite session to top)
-            Button(action: onToggleStar) {
-                Image(systemName: isStarred ? "star.fill" : "star")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundColor(
-                        isStarred
-                            ? Color(red: 0.99, green: 0.80, blue: 0.24)
-                            : (isHovering ? .white.opacity(0.65) : .white.opacity(0.22))
-                    )
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(isStarred ? "Unstar session" : "Star session (keep on top)")
+            if isPending {
+                // Confirm into Tether list
+                Button(action: onAccept) {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundColor(Color(red: 0.22, green: 0.84, blue: 0.46).opacity(isHovering ? 1.0 : 0.85))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Add session to Tether")
 
-            // Todo Done button
-            Button(action: onDone) {
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundColor(isHovering ? .white.opacity(0.85) : .white.opacity(0.35))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                // Dismiss pending session
+                Button(action: onDone) {
+                    Image(systemName: "xmark.circle")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundColor(isHovering ? .white.opacity(0.78) : .white.opacity(0.38))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Ignore session")
+            } else {
+                // Star button (pin favorite session to top)
+                Button(action: onToggleStar) {
+                    Image(systemName: isStarred ? "star.fill" : "star")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundColor(
+                            isStarred
+                                ? Color(red: 0.99, green: 0.80, blue: 0.24)
+                                : (isHovering ? .white.opacity(0.68) : .white.opacity(0.24))
+                        )
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isStarred ? "Unstar session" : "Star session (keep on top)")
+
+                // Todo Done button
+                Button(action: onDone) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundColor(isHovering ? .white.opacity(0.88) : .white.opacity(0.38))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Mark done (hide until next update)")
             }
-            .buttonStyle(.plain)
-            .help("Mark done (hide until next update)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8.5)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
-                    session.status == .waiting
-                        ? Color(red: 0.98, green: 0.75, blue: 0.18).opacity(isHovering ? 0.16 : 0.09)
-                        : Color.white.opacity(isHovering ? 0.10 : 0.05)
+                    isPending
+                        ? Color.white.opacity(isHovering ? 0.06 : 0.025)
+                        : (session.status == .waiting
+                            ? Color(red: 0.98, green: 0.75, blue: 0.18).opacity(isHovering ? 0.16 : 0.09)
+                            : Color.white.opacity(isHovering ? 0.10 : 0.05))
                 )
         )
         .opacity(isDragging ? 0.12 : 1.0)
@@ -1425,8 +1542,12 @@ struct SessionRow: View {
                 .strokeBorder(
                     isDragging
                         ? Color.white.opacity(0.28)
-                        : (isStarred ? Color(red: 0.99, green: 0.80, blue: 0.24).opacity(0.32) : Color.clear),
-                    style: isDragging ? StrokeStyle(lineWidth: 1, dash: [4, 3]) : StrokeStyle(lineWidth: 1)
+                        : (isPending
+                            ? Color.white.opacity(isHovering ? 0.34 : 0.20)
+                            : (isStarred ? Color(red: 0.99, green: 0.80, blue: 0.24).opacity(0.32) : Color.clear)),
+                    style: (isDragging || isPending)
+                        ? StrokeStyle(lineWidth: 1, dash: [4, 3])
+                        : StrokeStyle(lineWidth: 1)
                 )
         )
         .contentShape(Rectangle())
@@ -1488,9 +1609,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let windowStore = WindowStateStore()
 
-    private let defaultWidth: CGFloat = 310
-    private var lastExpandedHeight: CGFloat = 320
-    private let collapsedHeight: CGFloat = 44
+    private let defaultWidth: CGFloat = 400
+    private var lastExpandedHeight: CGFloat = 380
+    private let collapsedHeight: CGFloat = 48
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1569,7 +1690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vm.onCountChanged = { [weak self] count in
             self?.updateStatusItemTitle(count: count)
         }
-        updateStatusItemTitle(count: vm.sessions.count)
+        updateStatusItemTitle(count: vm.confirmedCount)
     }
 
     func windowDidMove(_ notification: Notification) {
