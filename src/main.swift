@@ -954,6 +954,8 @@ final class RadarViewModel: ObservableObject {
     @Published var isAlwaysOnTop: Bool = true
     @Published var wipLimit: Int = 3
     @Published var hoveredKey: String? = nil
+    @Published var isHoveringDismiss: Bool = false
+    @Published var isHoveringGrabber: Bool = false
     @Published var draggedKey: String? = nil
     @Published var starredVersion: Int = 0
     @Published var acceptedVersion: Int = 0
@@ -1087,6 +1089,7 @@ final class RadarViewModel: ObservableObject {
         let ta = subjectTokens(for: a.title)
         let tb = subjectTokens(for: b.title)
         guard !ta.isEmpty, !tb.isEmpty else { return false }
+        if ta == tb { return true }
         let inter = ta.intersection(tb)
         if inter.count >= 2 {
             let minCount = min(ta.count, tb.count)
@@ -1259,6 +1262,29 @@ struct PopoverResizeHandle: NSViewRepresentable {
         var onDragEnded: (() -> Void)?
         private var lastScreenY: CGFloat?
 
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            for area in trackingAreas { removeTrackingArea(area) }
+            addTrackingArea(NSTrackingArea(
+                rect: bounds,
+                options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            ))
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            NSCursor.resizeUpDown.set()
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            NSCursor.resizeUpDown.set()
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            NSCursor.arrow.set()
+        }
+
         override func resetCursorRects() {
             addCursorRect(bounds, cursor: .resizeUpDown)
         }
@@ -1304,15 +1330,17 @@ struct WidgetView: View {
             sessionList
             ZStack {
                 Capsule()
-                    .fill(Color.white.opacity(0.24))
-                    .frame(width: 38, height: 4)
+                    .fill(Color.white.opacity(vm.isHoveringGrabber ? 0.50 : 0.24))
+                    .frame(width: 44, height: 4)
                 PopoverResizeHandle(
                     onDragDeltaY: onResizeDeltaY,
                     onDragEnded: onResizeEnded
                 )
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 14)
+            .frame(height: 22)
+            .contentShape(Rectangle())
+            .onHover { hovering in vm.isHoveringGrabber = hovering }
 
             Divider().background(Color.white.opacity(0.08))
 
@@ -1323,12 +1351,14 @@ struct WidgetView: View {
                     Text("Dismiss")
                         .font(.system(size: 12, weight: .medium))
                 }
-                .foregroundColor(.white.opacity(0.65))
+                .foregroundColor(.white.opacity(vm.isHoveringDismiss ? 0.96 : 0.65))
                 .frame(maxWidth: .infinity)
-                .frame(height: 30)
+                .frame(height: 32)
+                .background(Color.white.opacity(vm.isHoveringDismiss ? 0.10 : 0.0))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovering in vm.isHoveringDismiss = hovering }
             .help("Close panel")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
