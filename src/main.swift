@@ -1033,11 +1033,92 @@ final class RadarViewModel: ObservableObject {
         onCountChanged?(0)
     }
 
+    struct DisplaySession: Identifiable {
+        let session: AgentSession
+        let isSubSession: Bool
+        var id: String { session.dismissKey }
+    }
+
     struct SessionGroup: Identifiable {
         let id: String
         let title: String
         let isStarredGroup: Bool
-        let sessions: [AgentSession]
+        let items: [DisplaySession]
+    }
+
+    private static func subjectKey(for title: String) -> String? {
+        let lower = title.lowercased()
+        let patterns: [(String, String)] = [
+            ("pr", #"\bpr[\s#_-]*(\d{2,})\b"#),
+            ("issue", #"\bissue[\s#_-]*(\d{2,})\b"#),
+            ("job", #"\bjob[\s#_-]*(\d{4,})\b"#),
+            ("num", #"#(\d{2,})\b"#)
+        ]
+        for (prefix, pattern) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: lower) {
+                return "\(prefix):\(lower[range])"
+            }
+        }
+        return nil
+    }
+
+    private static func subjectTokens(for title: String) -> Set<String> {
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "from", "this", "that", "pls", "please",
+            "work", "review", "fix", "goal", "session", "help", "can", "you"
+        ]
+        let cleaned = title.lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9\u4e00-\u9fff]+"#, with: " ", options: .regularExpression)
+        let parts = cleaned.split(separator: " ").map(String.init)
+        return Set(parts.filter { token in
+            if stopWords.contains(token) { return false }
+            let hasCJK = token.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+            return hasCJK ? token.count >= 2 : token.count >= 3
+        })
+    }
+
+    private static func sharesSubject(_ a: AgentSession, _ b: AgentSession) -> Bool {
+        if let ka = subjectKey(for: a.title), let kb = subjectKey(for: b.title) {
+            return ka == kb
+        }
+        let ta = subjectTokens(for: a.title)
+        let tb = subjectTokens(for: b.title)
+        guard !ta.isEmpty, !tb.isEmpty else { return false }
+        let inter = ta.intersection(tb)
+        if inter.count >= 2 {
+            let minCount = min(ta.count, tb.count)
+            return Double(inter.count) / Double(minCount) >= 0.6
+        }
+        return false
+    }
+
+    private func clusterBySubject(_ list: [AgentSession]) -> [DisplaySession] {
+        // Order: starred first, then normal (preserving stable order within each)
+        let starred = list.filter { starredStore.isStarred($0.dismissKey) }
+        let normal = list.filter { !starredStore.isStarred($0.dismissKey) }
+        let ordered = starred + normal
+
+        var clusters: [[AgentSession]] = []
+        for s in ordered {
+            if let idx = clusters.firstIndex(where: { cluster in
+                cluster.contains(where: { Self.sharesSubject($0, s) })
+            }) {
+                clusters[idx].append(s)
+            } else {
+                clusters.append([s])
+            }
+        }
+
+        var result: [DisplaySession] = []
+        for cluster in clusters {
+            for (i, s) in cluster.enumerated() {
+                result.append(DisplaySession(session: s, isSubSession: i > 0))
+            }
+        }
+        return result
     }
 
     var groupedSessions: [SessionGroup] {
@@ -1058,13 +1139,11 @@ final class RadarViewModel: ObservableObject {
         var groups: [SessionGroup] = []
         for key in projectOrder {
             if let list = buckets[key], !list.isEmpty {
-                let starred = list.filter { starredStore.isStarred($0.dismissKey) }
-                let normal = list.filter { !starredStore.isStarred($0.dismissKey) }
                 groups.append(SessionGroup(
                     id: "proj:\(key)",
                     title: projectDisplay[key] ?? key,
                     isStarredGroup: false,
-                    sessions: starred + normal
+                    items: clusterBySubject(list)
                 ))
             }
         }
@@ -1159,82 +1238,147 @@ struct VisualEffectView: NSViewRepresentable {
     }
 }
 
+struct PopoverResizeHandle: NSViewRepresentable {
+    var onDragDeltaY: (CGFloat) -> Void
+    var onDragEnded: () -> Void
+
+    func makeNSView(context: Context) -> ResizeNSView {
+        let v = ResizeNSView()
+        v.onDragDeltaY = onDragDeltaY
+        v.onDragEnded = onDragEnded
+        return v
+    }
+
+    func updateNSView(_ nsView: ResizeNSView, context: Context) {
+        nsView.onDragDeltaY = onDragDeltaY
+        nsView.onDragEnded = onDragEnded
+    }
+
+    final class ResizeNSView: NSView {
+        var onDragDeltaY: ((CGFloat) -> Void)?
+        var onDragEnded: (() -> Void)?
+        private var lastScreenY: CGFloat?
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeUpDown)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            lastScreenY = NSEvent.mouseLocation.y
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            let currentY = NSEvent.mouseLocation.y
+            if let prevY = lastScreenY {
+                // Dragging downward decreases screen Y, which should increase popover height
+                let deltaHeight = prevY - currentY
+                if abs(deltaHeight) > 0.5 {
+                    onDragDeltaY?(deltaHeight)
+                    lastScreenY = currentY
+                }
+            } else {
+                lastScreenY = currentY
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            lastScreenY = nil
+            onDragEnded?()
+        }
+    }
+}
+
 // MARK: - SwiftUI Widget View
 
 struct WidgetView: View {
     @ObservedObject var vm: RadarViewModel
-    var onTogglePin: (Bool) -> Void
-    var onResize: (Bool) -> Void
+    var onClose: () -> Void
+    var onQuit: () -> Void
+    var onResizeDeltaY: (CGFloat) -> Void
+    var onResizeEnded: () -> Void
 
     var body: some View {
-        ZStack {
-            VisualEffectView(material: .hudWindow, blendingMode: .behindWindow)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        VStack(spacing: 0) {
+            headerBar
+            Divider().background(Color.white.opacity(0.08))
+            sessionList
+            ZStack {
+                Capsule()
+                    .fill(Color.white.opacity(0.24))
+                    .frame(width: 38, height: 4)
+                PopoverResizeHandle(
+                    onDragDeltaY: onResizeDeltaY,
+                    onDragEnded: onResizeEnded
                 )
-
-            VStack(spacing: 0) {
-                headerBar
-                if !vm.isCollapsed {
-                    Divider().background(Color.white.opacity(0.08))
-                    sessionList
-                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity)
+            .frame(height: 14)
+
+            Divider().background(Color.white.opacity(0.08))
+
+            Button(action: onClose) {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Dismiss")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundColor(.white.opacity(0.65))
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close panel")
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(red: 0.11, green: 0.12, blue: 0.15))
         .preferredColorScheme(.dark)
     }
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            // Draggable left + spacer region (keeps buttons on the right conflict-free)
-            HStack(spacing: 8) {
-                // Active count badge
-                HStack(spacing: 5) {
-                    Text("\(vm.confirmedCount)")
-                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                        .foregroundColor(vm.isOverWipLimit ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white)
-                    Text("ACTIVE")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.6))
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule().fill(vm.isOverWipLimit ? Color.red.opacity(0.22) : Color.white.opacity(0.08))
-                )
-
-                // Waiting / Working signal pills
-                HStack(spacing: 9) {
-                    HStack(spacing: 4) {
-                        Circle().fill(SessionStatus.waiting.dotColor).frame(width: 8, height: 8)
-                        Text("\(vm.waitingCount)")
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white.opacity(0.92))
-                    }
-                    HStack(spacing: 4) {
-                        Circle().fill(SessionStatus.working.dotColor).frame(width: 8, height: 8)
-                        Text("\(vm.workingCount)")
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white.opacity(0.92))
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                Spacer(minLength: 4)
+            // Active count badge
+            HStack(spacing: 5) {
+                Text("\(vm.confirmedCount)")
+                    .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                    .foregroundColor(vm.isOverWipLimit ? Color(red: 1.0, green: 0.42, blue: 0.42) : .white)
+                Text("ACTIVE")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.6))
             }
-            .contentShape(Rectangle())
-            .overlay(WindowDragArea())
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule().fill(vm.isOverWipLimit ? Color.red.opacity(0.22) : Color.white.opacity(0.08))
+            )
+
+            // Waiting / Working signal pills
+            HStack(spacing: 9) {
+                HStack(spacing: 4) {
+                    Circle().fill(SessionStatus.waiting.dotColor).frame(width: 8, height: 8)
+                    Text("\(vm.waitingCount)")
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.92))
+                }
+                HStack(spacing: 4) {
+                    Circle().fill(SessionStatus.working.dotColor).frame(width: 8, height: 8)
+                    Text("\(vm.workingCount)")
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.92))
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Spacer(minLength: 4)
 
             // Manual refresh button
             Button(action: { vm.refresh() }) {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.6))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.65))
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1243,9 +1387,9 @@ struct WidgetView: View {
             // Clear all active button
             Button(action: { vm.clearAllActive() }) {
                 Image(systemName: "trash")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.white.opacity(vm.sessions.isEmpty ? 0.22 : 0.55))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(vm.sessions.isEmpty ? 0.22 : 0.6))
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1255,44 +1399,27 @@ struct WidgetView: View {
             // Restore dismissed button
             Button(action: { vm.resetDismissed() }) {
                 Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.5))
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.55))
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Restore dismissed sessions")
 
-            // Pin always-on-top toggle
-            Button(action: {
-                vm.isAlwaysOnTop.toggle()
-                onTogglePin(vm.isAlwaysOnTop)
-            }) {
-                Image(systemName: vm.isAlwaysOnTop ? "pin.fill" : "pin.slash")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(vm.isAlwaysOnTop ? .white.opacity(0.9) : .white.opacity(0.35))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(vm.isAlwaysOnTop ? "Pinned on top" : "Normal window level")
-
-            // Collapse toggle
-            Button(action: {
-                vm.isCollapsed.toggle()
-                onResize(vm.isCollapsed)
-            }) {
-                Image(systemName: vm.isCollapsed ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 11, weight: .semibold))
+            // Close popover button
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 22, height: 22)
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(vm.isCollapsed ? "Expand" : "Collapse to pill")
+            .help("Close panel")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
     }
 
     private var sessionList: some View {
@@ -1322,28 +1449,41 @@ struct WidgetView: View {
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundColor(.white.opacity(0.70))
                                         .lineLimit(1)
-                                    Text("\(group.sessions.count)")
+                                    Text("\(group.items.count)")
                                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
                                         .foregroundColor(.white.opacity(0.45))
                                     Spacer()
                                 }
                                 .padding(.horizontal, 4)
 
-                                ForEach(group.sessions) { session in
-                                    SessionRow(
-                                        session: session,
-                                        isPending: !vm.isAccepted(session),
-                                        isStarred: vm.isStarred(session),
-                                        isHovering: vm.hoveredKey == session.dismissKey,
-                                        isDragging: vm.draggedKey == session.dismissKey,
-                                        onHoverChange: { hovering in
-                                            vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
-                                        },
-                                        onFocus: { vm.openSession(session) },
-                                        onAccept: { vm.acceptSession(session) },
-                                        onToggleStar: { vm.toggleStar(session) },
-                                        onDone: { vm.markDone(session) }
-                                    )
+                                ForEach(group.items) { item in
+                                    let session = item.session
+                                    HStack(spacing: 0) {
+                                        if item.isSubSession {
+                                            Rectangle()
+                                                .fill(Color.white.opacity(0.18))
+                                                .frame(width: 2)
+                                                .padding(.leading, 8)
+                                                .padding(.trailing, 10)
+                                                .padding(.vertical, 4)
+                                        }
+                                        SessionRow(
+                                            session: session,
+                                            isPending: !vm.isAccepted(session),
+                                            isStarred: vm.isStarred(session),
+                                            isHovering: vm.hoveredKey == session.dismissKey,
+                                            isDragging: vm.draggedKey == session.dismissKey,
+                                            onHoverChange: { hovering in
+                                                vm.hoveredKey = hovering ? session.dismissKey : (vm.hoveredKey == session.dismissKey ? nil : vm.hoveredKey)
+                                            },
+                                            onFocus: {
+                                                vm.openSession(session)
+                                            },
+                                            onAccept: { vm.acceptSession(session) },
+                                            onToggleStar: { vm.toggleStar(session) },
+                                            onDone: { vm.markDone(session) }
+                                        )
+                                    }
                                     .onDrag({
                                         vm.draggedKey = session.dismissKey
                                         return NSItemProvider(object: session.dismissKey as NSString)
@@ -1563,158 +1703,71 @@ struct SessionRow: View {
     }
 }
 
-// MARK: - Window Frame Persistence
-
-struct WindowState: Codable {
-    var x: Double
-    var y: Double
-    var width: Double
-    var height: Double
-    var expandedHeight: Double
-    var isCollapsed: Bool
-}
-
-final class WindowStateStore {
-    private let fileURL: URL
-
-    init() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tether")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fileURL = dir.appendingPathComponent("window.json")
-    }
-
-    func load() -> WindowState? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(WindowState.self, from: data)
-    }
-
-    func save(_ state: WindowState) {
-        if let data = try? JSONEncoder().encode(state) {
-            try? data.write(to: fileURL)
-        }
-    }
-}
-
-// MARK: - App Delegate & Floating Panel
-
-final class FloatingPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-}
+// MARK: - App Delegate & Menu Bar Popover
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private var panel: FloatingPanel!
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var popover: NSPopover!
     private var vm = RadarViewModel()
     private var statusItem: NSStatusItem?
-    private let windowStore = WindowStateStore()
+    private let popoverWidth: CGFloat = 420
+    private var popoverHeight: CGFloat = 520
 
-    private let defaultWidth: CGFloat = 400
-    private var lastExpandedHeight: CGFloat = 380
-    private let collapsedHeight: CGFloat = 48
+    private var heightFileURL: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tether")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("popover.json")
+    }
+
+    private func loadPopoverHeight() -> CGFloat {
+        guard let data = try? Data(contentsOf: heightFileURL),
+              let saved = try? JSONDecoder().decode(Double.self, from: data) else { return 520 }
+        return min(max(CGFloat(saved), 240), 900)
+    }
+
+    private func savePopoverHeight() {
+        if let data = try? JSONEncoder().encode(Double(popoverHeight)) {
+            try? data.write(to: heightFileURL)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let initialRect: NSRect
-        if let saved = windowStore.load() {
-            lastExpandedHeight = max(CGFloat(saved.expandedHeight), 120)
-            vm.isCollapsed = saved.isCollapsed
-            let w = max(CGFloat(saved.width), defaultWidth)
-            let h = saved.isCollapsed ? collapsedHeight : max(CGFloat(saved.height), collapsedHeight)
-            let candidate = NSRect(x: saved.x, y: saved.y, width: w, height: h)
-            // Keep saved position as long as it intersects any connected screen
-            let onAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(candidate) }
-            if onAnyScreen {
-                initialRect = candidate
-            } else {
-                initialRect = NSRect(
-                    x: screenFrame.maxX - w - 20,
-                    y: screenFrame.maxY - h - 20,
-                    width: w,
-                    height: h
-                )
-            }
-        } else {
-            let initialSize = NSSize(width: defaultWidth, height: lastExpandedHeight)
-            let origin = NSPoint(
-                x: screenFrame.maxX - initialSize.width - 20,
-                y: screenFrame.maxY - initialSize.height - 20
-            )
-            initialRect = NSRect(origin: origin, size: initialSize)
-        }
-
-        panel = FloatingPanel(
-            contentRect: initialRect,
-            styleMask: [.borderless, .nonactivatingPanel, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        panel.delegate = self
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.isMovableByWindowBackground = false
-        panel.minSize = NSSize(width: defaultWidth, height: collapsedHeight)
+        popoverHeight = loadPopoverHeight()
+        popover = NSPopover()
+        popover.behavior = .applicationDefined
+        popover.animates = true
+        popover.contentSize = NSSize(width: popoverWidth, height: popoverHeight)
 
         let rootView = WidgetView(
             vm: vm,
-            onTogglePin: { [weak self] pinned in
-                self?.panel.level = pinned ? .floating : .normal
+            onClose: { [weak self] in
+                self?.closePopover()
             },
-            onResize: { [weak self] collapsed in
+            onQuit: {
+                NSApp.terminate(nil)
+            },
+            onResizeDeltaY: { [weak self] delta in
                 guard let self else { return }
-                let oldFrame = self.panel.frame
-                if collapsed && oldFrame.height > self.collapsedHeight + 20 {
-                    self.lastExpandedHeight = oldFrame.height
+                let maxH = (NSScreen.main?.visibleFrame.height ?? 900) * 0.85
+                let nextH = min(max(self.popoverHeight + delta, 240), maxH)
+                if abs(nextH - self.popoverHeight) > 0.5 {
+                    self.popoverHeight = nextH
+                    self.popover.contentSize = NSSize(width: self.popoverWidth, height: nextH)
                 }
-                let targetWidth = max(oldFrame.width, self.defaultWidth)
-                let targetHeight = collapsed ? self.collapsedHeight : self.lastExpandedHeight
-                let targetSize = NSSize(width: targetWidth, height: targetHeight)
-                let newOrigin = NSPoint(
-                    x: oldFrame.minX,
-                    y: oldFrame.maxY - targetSize.height
-                )
-                self.panel.setFrame(NSRect(origin: newOrigin, size: targetSize), display: true, animate: false)
-                self.saveWindowState()
+            },
+            onResizeEnded: { [weak self] in
+                self?.savePopoverHeight()
             }
         )
-
-        panel.contentView = NSHostingView(rootView: rootView)
-        panel.orderFrontRegardless()
+        popover.contentViewController = NSHostingController(rootView: rootView)
 
         setupMenuBarItem()
         vm.onCountChanged = { [weak self] count in
             self?.updateStatusItemTitle(count: count)
         }
         updateStatusItemTitle(count: vm.confirmedCount)
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        saveWindowState()
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        if !vm.isCollapsed && panel.frame.height > collapsedHeight + 20 {
-            lastExpandedHeight = panel.frame.height
-        }
-        saveWindowState()
-    }
-
-    private func saveWindowState() {
-        guard panel != nil else { return }
-        let f = panel.frame
-        windowStore.save(WindowState(
-            x: f.origin.x,
-            y: f.origin.y,
-            width: f.size.width,
-            height: f.size.height,
-            expandedHeight: lastExpandedHeight,
-            isCollapsed: vm.isCollapsed
-        ))
     }
 
     private func makeMenuBarIcon() -> NSImage {
@@ -1736,7 +1789,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             circle.addClip()
 
             let strands: [(NSPoint, NSPoint, NSPoint)] = [
-                // (start, end, control)
                 (NSPoint(x: center.x - r, y: center.y + 1.8), NSPoint(x: center.x + r, y: center.y + 3.2), NSPoint(x: center.x, y: center.y - 2.2)),
                 (NSPoint(x: center.x - r, y: center.y - 2.6), NSPoint(x: center.x + r, y: center.y - 0.8), NSPoint(x: center.x + 0.5, y: center.y - 5.5)),
                 (NSPoint(x: center.x - 2.2, y: center.y + r), NSPoint(x: center.x + 3.6, y: center.y - r), NSPoint(x: center.x - 3.0, y: center.y - 1.5)),
@@ -1777,35 +1829,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem?.button?.title = count > 0 ? " \(count)" : ""
     }
 
-    private var toggleItem: NSMenuItem?
-
     private func setupMenuBarItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem?.button?.image = makeMenuBarIcon()
-        statusItem?.button?.imagePosition = .imageLeading
-        let menu = NSMenu()
-        let toggle = NSMenuItem(title: "Hide Widget", action: #selector(toggleWidgetVisibility), keyEquivalent: "h")
-        self.toggleItem = toggle
-        menu.addItem(toggle)
-        menu.addItem(NSMenuItem(title: "Focus Widget", action: #selector(showWidget), keyEquivalent: ""))
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit Tether", action: #selector(quitApp), keyEquivalent: "q"))
-        statusItem?.menu = menu
+        guard let button = statusItem?.button else { return }
+        button.image = makeMenuBarIcon()
+        button.imagePosition = .imageLeading
+        button.target = self
+        button.action = #selector(handleStatusBarClick(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
-    @objc private func toggleWidgetVisibility() {
-        if panel.isVisible {
-            panel.orderOut(nil)
-            toggleItem?.title = "Show Widget"
+    @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else {
+            togglePopover(sender)
+            return
+        }
+        if event.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(NSMenuItem(title: "Refresh", action: #selector(refreshNow), keyEquivalent: "r"))
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(NSMenuItem(title: "Quit Tether", action: #selector(quitApp), keyEquivalent: "q"))
+            statusItem?.menu = menu
+            statusItem?.button?.performClick(nil)
+            statusItem?.menu = nil
         } else {
-            panel.orderFrontRegardless()
-            toggleItem?.title = "Hide Widget"
+            togglePopover(sender)
         }
     }
 
-    @objc private func showWidget() {
-        panel.orderFrontRegardless()
-        toggleItem?.title = "Hide Widget"
+    private func togglePopover(_ sender: NSStatusBarButton) {
+        if popover.isShown {
+            closePopover()
+        } else {
+            vm.refresh()
+            NSApp.activate()
+            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            if let win = popover.contentViewController?.view.window {
+                win.level = .floating
+                win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+                win.makeKey()
+            }
+        }
+    }
+
+    private func closePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+    }
+
+    @objc private func refreshNow() {
+        vm.refresh()
     }
 
     @objc private func quitApp() {
